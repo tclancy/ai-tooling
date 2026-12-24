@@ -102,7 +102,7 @@ MIGRATE_PY="$REPO/skills/migrating-ai-platforms/migrate.py"
 # --- migrate.py normalizes Claude zip bundles, drops banter/secrets, honors curation.json
 scenario scenario_migrate_claude_bundle_and_curation
 tmp="$(mktemp -d)"
-python3 - "$tmp" <<'PY'
+uv run python - "$tmp" <<'PY'
 import json
 import sys
 import zipfile
@@ -110,6 +110,7 @@ from pathlib import Path
 
 base = Path(sys.argv[1]) / "export"
 base.mkdir(parents=True)
+(base / "._appledouble.json").write_bytes(b"\x00\x05\x16\x07corrupt")
 
 with zipfile.ZipFile(base / "projects-000.zip", "w") as zf:
     zf.writestr("projects/blank.json", json.dumps({"uuid": "p-blank", "name": "", "docs": []}))
@@ -174,6 +175,18 @@ with zipfile.ZipFile(base / "conversations-000.zip", "w") as zf:
             ],
         },
         {
+            "uuid": "c-chan-traversal",
+            "name": "Channel traversal probe",
+            "summary": "",
+            "project_uuid": "channel:../../outside-group",
+            "created_at": "2026-11-09T04:00:00Z",
+            "updated_at": "2026-11-09T05:00:00Z",
+            "chat_messages": [
+                {"sender": "human", "text": "Testing untrusted project_uuid channel prefix. " * 10},
+                {"sender": "assistant", "text": "Must slugify safely inside groups directory. " * 10},
+            ],
+        },
+        {
             "uuid": "c-empty",
             "name": "Empty thread",
             "summary": "",
@@ -222,6 +235,12 @@ with zipfile.ZipFile(base / "claude_code_cloud-000.zip", "w") as zf:
     }))
 PY
 
+# Overlapping or nested --out inside input must be refused
+uv run --script "$MIGRATE_PY" "$tmp/export" --out "$tmp/export" >/dev/null 2>&1 \
+  && fail "migrate.py accepted --out equal to input directory"
+uv run --script "$MIGRATE_PY" "$tmp/export" --out "$tmp/export/nested" >/dev/null 2>&1 \
+  && fail "migrate.py accepted --out nested inside input directory"
+
 summary="$(uv run --script "$MIGRATE_PY" "$tmp/export" --out "$tmp/out")" || fail "migrate.py run 1 failed"
 kept="$(echo "$summary" | grep -o '[0-9]* kept' | awk '{print $1}')"
 dropped="$(echo "$summary" | grep -o '[0-9]* dropped' | awk '{print $1}')"
@@ -231,7 +250,7 @@ if assert_number "migrate kept" "$kept" \
    && assert_number "migrate dropped" "$dropped" \
    && assert_number "migrate projects" "$projs" \
    && assert_number "migrate memories" "$mems"; then
-  [ "$kept" = "2" ] || fail "expected 2 kept threads, got $kept ($summary)"
+  [ "$kept" = "3" ] || fail "expected 3 kept threads, got $kept ($summary)"
   [ "$dropped" = "3" ] || fail "expected 3 dropped threads, got $dropped ($summary)"
   [ "$projs" = "1" ] || fail "expected 1 merged project, got $projs ($summary)"
   [ "$mems" = "3" ] || fail "expected 3 secret-clean memory candidates, got $mems ($summary)"
@@ -241,20 +260,30 @@ grep -q "Market Basket #36" "$tmp/out/projects/cooking/AGENTS.md" || fail "missi
 grep -q 'knowledge/nested/house-rules.md' "$tmp/out/projects/cooking/AGENTS.md" || fail "missing nested doc reference"
 [ -f "$tmp/out/projects/cooking/knowledge/nested/house-rules.md" ] || fail "missing extracted nested project doc"
 grep -q "Messages:\*\* 3" "$tmp/out/groups/cooking.md" || fail "coalesced timeline reply m3 missing from channel thread"
+[ ! -f "$tmp/outside-group.md" ] && [ -f "$tmp/out/groups/outside-group.md" ] || fail "channel project_uuid traversal escaped groups/"
 [ ! -f "$tmp/escape.md" ] && [ -f "$tmp/out/memory-files/escape.md" ] || fail "traversal path was not contained in memory-files"
 grep -q '\\\\|' "$tmp/out/memories.jsonl" && fail "memories.jsonl escaped pipe outside markdown table"
 [ -f "$tmp/out/routines.md" ] || fail "missing routines.md"
 grep -q "ghp_" "$tmp/out/memories.jsonl" && fail "secret leaked into memories.jsonl"
 grep -q "claude:conv:c-banter" "$tmp/out/dropped.md" || fail "dropped.md missing banter audit line"
 
-# Also verify unzipped directory exports preserve projects/ and memories/ prefixes
-mkdir -p "$tmp/unzipped"
-for z in "$tmp/export"/*.zip; do unzip -q "$z" -d "$tmp/unzipped"; done
+# Verify unzipped directory exports (and mixed zip+unzipped dirs) deduplicate identically
+uv run python - "$tmp/export" "$tmp/unzipped" <<'PY'
+import sys
+import zipfile
+from pathlib import Path
+
+src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+dst.mkdir(parents=True, exist_ok=True)
+for z in sorted(src.glob("*.zip")):
+    with zipfile.ZipFile(z) as zf:
+        zf.extractall(dst)
+PY
 uz_summary="$(uv run --script "$MIGRATE_PY" "$tmp/unzipped" --out "$tmp/uz_out")" || fail "unzipped migrate failed"
 [ "$uz_summary" = "$summary" ] || fail "unzipped export summary '$uz_summary' != zipped '$summary'"
 
 # Refine curation.json: rescue c-short and add cooking topic rule, then verify byte-identical idempotency
-python3 - "$tmp/out/curation.json" <<'PY'
+uv run python - "$tmp/out/curation.json" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -269,24 +298,46 @@ PY
 summary2="$(uv run --script "$MIGRATE_PY" "$tmp/export" --out "$tmp/out")" || fail "migrate.py run 2 failed"
 kept2="$(echo "$summary2" | grep -o '[0-9]* kept' | awk '{print $1}')"
 if assert_number "migrate kept after curation" "$kept2"; then
-  [ "$kept2" = "3" ] || fail "expected 3 kept threads after rescue, got $kept2 ($summary2)"
+  [ "$kept2" = "4" ] || fail "expected 4 kept threads after rescue, got $kept2 ($summary2)"
 fi
 grep -q "Swiss chicken skillet recipe" "$tmp/out/groups/cooking.md" || fail "topic_rules did not route c-swiss to cooking"
 
-snap1="$(cd "$tmp/out" && find . -type f | sort | while IFS= read -r f; do shasum -a 256 "$f"; done)"
+snap1="$(uv run python - "$tmp/out" <<'PY'
+import hashlib
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+for p in sorted(root.rglob("*")):
+    if p.is_file():
+        digest = hashlib.sha256(p.read_bytes()).hexdigest()
+        print(f"{digest}  {p.relative_to(root).as_posix()}")
+PY
+)"
 file_count="$(printf '%s\n' "$snap1" | grep -c '^[0-9a-f]')"
 if assert_number "snapshot file count" "$file_count"; then
   [ "$file_count" -ge 8 ] || fail "expected >=8 output files in snapshot, got $file_count"
 fi
 uv run --script "$MIGRATE_PY" "$tmp/export" --out "$tmp/out" >/dev/null || fail "migrate.py run 3 failed"
-snap2="$(cd "$tmp/out" && find . -type f | sort | while IFS= read -r f; do shasum -a 256 "$f"; done)"
+snap2="$(uv run python - "$tmp/out" <<'PY'
+import hashlib
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+for p in sorted(root.rglob("*")):
+    if p.is_file():
+        digest = hashlib.sha256(p.read_bytes()).hexdigest()
+        print(f"{digest}  {p.relative_to(root).as_posix()}")
+PY
+)"
 [ "$snap1" = "$snap2" ] || fail "migrate.py re-run was not byte-identical"
 rm -rf "$tmp"
 
 # --- migrate.py also normalizes ChatGPT conversations.json exports
 scenario scenario_migrate_chatgpt_conversations
 tmp="$(mktemp -d)"
-python3 - "$tmp/conversations.json" <<'PY'
+uv run python - "$tmp/conversations.json" <<'PY'
 import json
 import sys
 from pathlib import Path

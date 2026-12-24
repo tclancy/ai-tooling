@@ -9,8 +9,8 @@ Reads a directory (or single .zip/.json) from a Claude or ChatGPT data export,
 separates substantive work from throwaway banter via deterministic rules plus a
 user-owned curation.json file, and emits byte-identical output across re-runs.
 
-    python3 skills/migrating-ai-platforms/migrate.py ~/Desktop --out ./migrated
-    ./skills/migrating-ai-platforms/migrate.py ~/Desktop --out ./migrated
+    python3 skills/migrating-ai-platforms/migrate.py ./claude-export --out ./migrated
+    ./skills/migrating-ai-platforms/migrate.py ./claude-export --out ./migrated
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import datetime as dt
 import json
 import os
 import re
+import sys
 import zipfile
 from pathlib import Path
 
@@ -95,7 +96,7 @@ class MemoryCandidate:
 class ExportBundle:
     projects: dict[str, ProjectRecord] = dc.field(default_factory=dict)
     threads: list[ThreadRecord] = dc.field(default_factory=list)
-    memory_files: list[tuple[str, str, str]] = dc.field(default_factory=list)
+    memory_files: dict[str, tuple[str, str]] = dc.field(default_factory=dict)
     global_memories: list[str] = dc.field(default_factory=list)
     routines: list[dict] = dc.field(default_factory=list)
 
@@ -138,6 +139,17 @@ def safe_join(base_dir: Path, raw_path: str) -> Path | None:
     return candidate
 
 
+def validate_paths(input_path: Path, out_dir: Path):
+    in_res = input_path.resolve()
+    out_res = out_dir.resolve()
+    if in_res == out_res or in_res.is_relative_to(out_res):
+        raise ValueError(f"--out ({out_dir}) must not contain input ({input_path})")
+    if input_path.is_dir() and out_res.is_relative_to(in_res):
+        raise ValueError(
+            f"--out ({out_dir}) must not lie inside input directory ({input_path})"
+        )
+
+
 def iso_from_epoch(val: float | None) -> str:
     if not val:
         return "1970-01-01T00:00:00Z"
@@ -145,27 +157,48 @@ def iso_from_epoch(val: float | None) -> str:
     return ts.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def is_ignored_json_name(rel_name: str) -> bool:
+    base = rel_name.rsplit("/", 1)[-1]
+    return base == "curation.json" or base.startswith("._")
+
+
+def decode_json_bytes(raw: bytes, label: str):
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        print(f"migrate.py: skipping unreadable JSON {label}: {exc}", file=sys.stderr)
+        return None
+
+
+def iter_zip_json(zpath: Path):
+    with zipfile.ZipFile(zpath) as zf:
+        for name in sorted(zf.namelist()):
+            if name.endswith(".json") and not is_ignored_json_name(name):
+                parsed = decode_json_bytes(zf.read(name), f"{zpath.name}:{name}")
+                if parsed is not None:
+                    yield name, parsed
+
+
 def iter_json_blobs(input_path: Path):
     if input_path.is_file():
         if input_path.suffix == ".zip" and zipfile.is_zipfile(input_path):
-            with zipfile.ZipFile(input_path) as zf:
-                for name in sorted(zf.namelist()):
-                    if name.endswith(".json"):
-                        yield name, json.loads(zf.read(name).decode("utf-8"))
-        elif input_path.suffix == ".json" and input_path.name != "curation.json":
-            yield input_path.name, json.loads(input_path.read_text(encoding="utf-8"))
+            yield from iter_zip_json(input_path)
+        elif input_path.suffix == ".json" and not is_ignored_json_name(input_path.name):
+            rel = f"{input_path.parent.name}/{input_path.name}"
+            parsed = decode_json_bytes(input_path.read_bytes(), str(input_path))
+            if parsed is not None:
+                yield rel, parsed
         return
 
     for zpath in sorted(input_path.glob("*.zip")):
         if zipfile.is_zipfile(zpath):
-            with zipfile.ZipFile(zpath) as zf:
-                for name in sorted(zf.namelist()):
-                    if name.endswith(".json"):
-                        yield name, json.loads(zf.read(name).decode("utf-8"))
+            yield from iter_zip_json(zpath)
     for jpath in sorted(input_path.rglob("*.json")):
-        if jpath.name != "curation.json":
-            rel = jpath.relative_to(input_path).as_posix()
-            yield rel, json.loads(jpath.read_text(encoding="utf-8"))
+        rel = jpath.relative_to(input_path).as_posix()
+        if not is_ignored_json_name(rel):
+            parsed = decode_json_bytes(jpath.read_bytes(), rel)
+            if parsed is not None:
+                yield rel, parsed
 
 
 def normalize_doc_list(raw_docs: list[dict]) -> list[DocFile]:
@@ -301,6 +334,23 @@ def resolve_reply_root(mid: str, parents: dict[str, str]) -> str:
     return cur
 
 
+def dedupe_channel_messages(messages: list[dict]) -> list[dict]:
+    by_id: dict[str, dict] = {}
+    for idx, msg in enumerate(messages):
+        key = (
+            msg.get("message_id")
+            or f"{msg.get('channel_id')}:{msg.get('created_at')}:{idx}"
+        )
+        prev = by_id.get(key)
+        cur_ts = msg.get("edited_at") or msg.get("created_at") or ""
+        prev_ts = (
+            (prev.get("edited_at") or prev.get("created_at") or "") if prev else ""
+        )
+        if prev is None or cur_ts >= prev_ts:
+            by_id[key] = msg
+    return list(by_id.values())
+
+
 def parse_channel_threads(
     channels: list[dict], messages: list[dict]
 ) -> list[ThreadRecord]:
@@ -309,16 +359,17 @@ def parse_channel_threads(
         for ch in channels
         if ch.get("channel_id")
     }
+    unique_msgs = dedupe_channel_messages(messages)
     parents = {
         m["message_id"]: (
             m.get("thread_root_message_id") or m.get("in_reply_to_message_id") or ""
         )
-        for m in messages
+        for m in unique_msgs
         if m.get("message_id")
     }
     grouped: dict[tuple[str, str], list[dict]] = {}
     last_tl: dict[str, tuple[str, str]] = {}
-    for msg in sorted(messages, key=lambda m: m.get("created_at") or ""):
+    for msg in sorted(unique_msgs, key=lambda m: m.get("created_at") or ""):
         cid = msg.get("channel_id")
         mid = msg.get("message_id") or msg.get("created_at") or "msg"
         if not cid:
@@ -341,30 +392,48 @@ def parse_channel_threads(
     ]
 
 
-def is_segment_match(rel_name: str, folder: str) -> bool:
-    parts = rel_name.split("/")
-    return len(parts) >= 2 and folder in parts[:-1]
+def is_project_blob(name: str, data: dict) -> bool:
+    parts = name.split("/")
+    in_folder = len(parts) >= 2 and "projects" in parts[:-1]
+    has_keys = "prompt_template" in data and "docs" in data
+    return "uuid" in data and (in_folder or has_keys)
+
+
+def is_memory_blob(name: str, data: dict) -> bool:
+    parts = name.split("/")
+    in_folder = len(parts) >= 2 and "memories" in parts[:-1]
+    has_keys = "memory_files" in data or "conversations_memory" in data
+    return in_folder or has_keys
+
+
+def record_memory_files(bundle: ExportBundle, items: list):
+    for mf in items:
+        if not (isinstance(mf, dict) and mf.get("path") and mf.get("content")):
+            continue
+        path = mf["path"]
+        updated = mf.get("updated_at") or ""
+        prev = bundle.memory_files.get(path)
+        if prev is None or updated >= prev[1]:
+            bundle.memory_files[path] = (mf["content"], updated)
 
 
 def ingest_blob(
     name: str, data, bundle: ExportBundle, aliases: dict[str, str], cloud: dict
 ):
-    if is_segment_match(name, "projects") and isinstance(data, dict) and "uuid" in data:
+    if isinstance(data, dict) and is_project_blob(name, data):
         proj = parse_claude_project(data, aliases)
         if proj:
-            bundle.projects[proj.uuid] = proj
-    elif is_segment_match(name, "memories") and isinstance(data, dict):
+            prev = bundle.projects.get(proj.uuid)
+            if prev is None or proj.updated_at >= prev.updated_at:
+                bundle.projects[proj.uuid] = proj
+    elif isinstance(data, dict) and is_memory_blob(name, data):
         gm = (data.get("conversations_memory") or "").strip()
         if gm and gm not in bundle.global_memories:
             bundle.global_memories.append(gm)
         cloud.setdefault("project_memories", {}).update(
             data.get("project_memories") or {}
         )
-        for mf in data.get("memory_files") or []:
-            if isinstance(mf, dict) and mf.get("path") and mf.get("content"):
-                bundle.memory_files.append(
-                    (mf["path"], mf["content"], mf.get("updated_at") or "")
-                )
+        record_memory_files(bundle, data.get("memory_files") or [])
     elif isinstance(data, list) and data and isinstance(data[0], dict):
         if "chat_messages" in data[0]:
             bundle.threads.extend(parse_claude_conversation(item) for item in data)
@@ -384,7 +453,7 @@ def attach_project_memories(bundle: ExportBundle, project_memories: dict[str, st
     for puuid, text in project_memories.items():
         if puuid in bundle.projects and text.strip():
             bundle.projects[puuid].memory_text = text.strip()
-    for path, content, _ in bundle.memory_files:
+    for path, (content, _) in sorted(bundle.memory_files.items()):
         m = re.match(r"^/projects/([^/]+)/(.+)$", path)
         if m and m.group(1) in bundle.projects:
             rel = sanitize_relpath(m.group(2))
@@ -394,12 +463,19 @@ def attach_project_memories(bundle: ExportBundle, project_memories: dict[str, st
                 )
 
 
+def dedupe_doc_list(docs: list[DocFile]) -> list[DocFile]:
+    by_name = {d.filename: d for d in docs}
+    return [by_name[k] for k in sorted(by_name)]
+
+
 def merge_projects_by_slug(
     projects: dict[str, ProjectRecord],
 ) -> dict[str, ProjectRecord]:
     merged: dict[str, ProjectRecord] = {}
     for proj in sorted(projects.values(), key=lambda p: (p.slug, p.updated_at, p.uuid)):
         if proj.slug not in merged:
+            proj.docs = dedupe_doc_list(proj.docs)
+            proj.notes = dedupe_doc_list(proj.notes)
             merged[proj.slug] = proj
             continue
         target = merged[proj.slug]
@@ -407,8 +483,8 @@ def merge_projects_by_slug(
             cur, new = getattr(target, field), getattr(proj, field)
             if new and new not in cur:
                 setattr(target, field, f"{cur}\n\n{new}".strip() if cur else new)
-        target.docs.extend(proj.docs)
-        target.notes.extend(proj.notes)
+        target.docs = dedupe_doc_list([*target.docs, *proj.docs])
+        target.notes = dedupe_doc_list([*target.notes, *proj.notes])
         target.updated_at = max(target.updated_at, proj.updated_at)
     return merged
 
@@ -471,7 +547,7 @@ def assign_thread_group(
     if thread.source_id in overrides:
         return slugify(overrides[thread.source_id])
     if thread.project_uuid.startswith("channel:"):
-        chan_slug = thread.project_uuid.split(":", 1)[1]
+        chan_slug = slugify(thread.project_uuid.split(":", 1)[1])
         if chan_slug != "claude":
             return chan_slug
     if thread.project_uuid in projects_by_uuid:
@@ -520,7 +596,7 @@ def build_memory_candidates(
     bundle: ExportBundle, slug_by_uuid: dict[str, str]
 ) -> list[MemoryCandidate]:
     by_key: dict[tuple[str, str], MemoryCandidate] = {}
-    for path, content, updated_at in sorted(bundle.memory_files):
+    for path, (content, updated_at) in sorted(bundle.memory_files.items()):
         rel = sanitize_relpath(path)
         if rel is None or rel.name == "index.md" or SECRET_RE.search(content):
             continue
@@ -571,7 +647,9 @@ def render_project_agents_md(proj: ProjectRecord) -> str:
 
 def write_projects(out_dir: Path, merged_projects: dict[str, ProjectRecord]):
     for slug, proj in sorted(merged_projects.items()):
-        pdir = out_dir / "projects" / slug
+        pdir = safe_join(out_dir / "projects", slugify(slug))
+        if pdir is None:
+            continue
         pdir.mkdir(parents=True, exist_ok=True)
         (pdir / "AGENTS.md").write_text(
             render_project_agents_md(proj), encoding="utf-8"
@@ -592,8 +670,12 @@ def write_groups(out_dir: Path, grouped: dict[str, list[ThreadRecord]]):
     gdir = out_dir / "groups"
     gdir.mkdir(parents=True, exist_ok=True)
     for group, items in sorted(grouped.items()):
+        safe_group = slugify(group)
+        dest = safe_join(gdir, f"{safe_group}.md")
+        if dest is None:
+            continue
         ordered = sorted(items, key=lambda t: (t.created_at, t.source_id), reverse=True)
-        lines = [f"# Group: {group} ({len(ordered)} threads)", ""]
+        lines = [f"# Group: {safe_group} ({len(ordered)} threads)", ""]
         for t in ordered:
             date_s = t.created_at[:10] or "unknown"
             lines.append(f"## {date_s} — {t.title}")
@@ -608,9 +690,7 @@ def write_groups(out_dir: Path, grouped: dict[str, list[ThreadRecord]]):
             if t.closing:
                 lines.append(f"- **Last reply:** {t.closing}")
             lines.append("")
-        (gdir / f"{group}.md").write_text(
-            "\n".join(lines).rstrip() + "\n", encoding="utf-8"
-        )
+        dest.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
 
 
 def write_dropped(out_dir: Path, dropped: list[tuple[ThreadRecord, str]]):
@@ -643,7 +723,7 @@ def write_memories_and_routines(
         (out_dir / "global-memory.md").write_text(
             "\n\n---\n\n".join(bundle.global_memories) + "\n", encoding="utf-8"
         )
-    for path, content, _ in sorted(bundle.memory_files):
+    for path, (content, _) in sorted(bundle.memory_files.items()):
         dest = safe_join(out_dir / "memory-files", path)
         if dest is not None:
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -695,7 +775,10 @@ def write_index(
         "|---|---:|---|",
     ]
     for grp, items in sorted(grouped.items(), key=lambda kv: (-len(kv[1]), kv[0])):
-        lines.append(f"| `{grp}` | {len(items)} | [groups/{grp}.md](groups/{grp}.md) |")
+        safe_grp = slugify(grp)
+        lines.append(
+            f"| `{safe_grp}` | {len(items)} | [groups/{safe_grp}.md](groups/{safe_grp}.md) |"
+        )
     if merged_projects:
         lines.extend(
             ["", "## Projects", "", "| Project | Slug | Starter |", "|---|---|---|"]
@@ -728,9 +811,19 @@ def clean_generated_outputs(out_dir: Path):
             fpath.unlink()
 
 
+def dedupe_threads(threads: list[ThreadRecord]) -> list[ThreadRecord]:
+    by_id: dict[str, ThreadRecord] = {}
+    for thread in threads:
+        prev = by_id.get(thread.source_id)
+        if prev is None or thread.updated_at >= prev.updated_at:
+            by_id[thread.source_id] = thread
+    return [by_id[k] for k in sorted(by_id)]
+
+
 def run_migration(
     input_path: Path, out_dir: Path, min_chars: int, trivial_max_msgs: int
 ):
+    validate_paths(input_path, out_dir)
     curation = load_curation(out_dir)
     aliases = {k.lower(): v for k, v in (curation.get("project_aliases") or {}).items()}
     bundle = load_export(input_path, aliases)
@@ -746,11 +839,7 @@ def run_migration(
 
     grouped: dict[str, list[ThreadRecord]] = {}
     dropped: list[tuple[ThreadRecord, str]] = []
-    seen_threads: set[str] = set()
-    for thread in sorted(bundle.threads, key=lambda t: t.source_id):
-        if thread.source_id in seen_threads:
-            continue
-        seen_threads.add(thread.source_id)
+    for thread in dedupe_threads(bundle.threads):
         reason = drop_reason(
             thread, keep_ids, drop_ids, patterns, min_chars, trivial_max_msgs
         )
@@ -800,6 +889,10 @@ def main():
     args = parse_args()
     if not args.input.exists():
         raise SystemExit(f"migrate.py: input path not found: {args.input}")
+    try:
+        validate_paths(args.input, args.out)
+    except ValueError as exc:
+        raise SystemExit(f"migrate.py: {exc}") from exc
     os.makedirs(args.out, exist_ok=True)
     run_migration(args.input, args.out, args.min_chars, args.trivial_max_msgs)
 
