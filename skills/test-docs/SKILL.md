@@ -141,7 +141,7 @@ worktree. If that rerun gets stuck, it's a finding like any other.
   unresolved blockers get their own section — never silence.
 - **Screenshots of rendering bugs go in the PR.** GitHub's API can't upload
   images into a PR body, so push them to a separate evidence branch (e.g.
-  `claude/test-docs-evidence`) and embed their raw.githubusercontent URLs —
+  `agents/test-docs-evidence`) and embed their raw.githubusercontent URLs —
   the docs PR itself stays image-free.
 - Update the environment runbook (`.claude/test-docs-env.md`) with anything
   this run taught you: new pocket sources, cleanup steps, limitations hit.
