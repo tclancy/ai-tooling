@@ -119,7 +119,7 @@ with zipfile.ZipFile(base / "projects-000.zip", "w") as zf:
         "description": "Kitchen workflows",
         "prompt_template": "Use chicken breast for family meals.",
         "updated_at": "2026-11-01T00:00:00Z",
-        "docs": [{"uuid": "d1", "filename": "house-rules.md", "content": "No bread baking."}],
+        "docs": [{"uuid": "d1", "filename": "nested/house-rules.md", "content": "No bread baking."}],
     }))
     zf.writestr("projects/p2.json", json.dumps({
         "uuid": "p-cook-2",
@@ -138,12 +138,17 @@ with zipfile.ZipFile(base / "memories-000.zip", "w") as zf:
         "memory_files": [
             {
                 "path": "/areas/saturday-picks.md",
-                "content": "---\nname: saturday-picks\ndescription: Weekly menu workflow\n---\nThree recipes plus an aisle-sorted list for Market Basket.",
+                "content": "---\nname: saturday-picks\ndescription: Weekly menu | aisle workflow\n---\nThree recipes plus an aisle-sorted list for Market Basket.",
                 "updated_at": "2026-12-01T00:00:00Z",
             },
             {
                 "path": "/projects/p-cook-1/topics/sauces.md",
                 "content": "---\nname: sauces\ndescription: Sauce rescues\n---\nSalt first if flat, honey if sharp, fish sauce slowly for depth.",
+                "updated_at": "2026-12-02T00:00:00Z",
+            },
+            {
+                "path": "/../../escape.md",
+                "content": "---\nname: escape\ndescription: Traversal check\n---\nMust stay inside memory-files directory and never escape out_dir.",
                 "updated_at": "2026-12-02T00:00:00Z",
             },
             {
@@ -207,7 +212,8 @@ with zipfile.ZipFile(base / "claude_code_cloud-000.zip", "w") as zf:
     zf.writestr("claude_code_cloud/channels/messages.json", json.dumps({
         "claude_code_cloud": [
             {"message_id": "m1", "channel_id": "chan_cook", "author_account_uuid": "u1", "text": "Braise dry rotisserie chicken with stock and passata." * 4, "created_at": "2026-12-14T22:39:00Z"},
-            {"message_id": "m2", "thread_root_message_id": "m1", "channel_id": "chan_cook", "author_account_uuid": None, "text": "Add roasted garlic paste with the stock so it will not scorch." * 4, "created_at": "2026-12-14T22:41:00Z"},
+            {"message_id": "m2", "channel_id": "chan_cook", "author_account_uuid": "u1", "text": "Follow-up in same hour timeline." * 4, "created_at": "2026-12-14T22:40:00Z"},
+            {"message_id": "m3", "in_reply_to_message_id": "m2", "channel_id": "chan_cook", "author_account_uuid": None, "text": "Add roasted garlic paste with the stock so it will not scorch." * 4, "created_at": "2026-12-14T22:41:00Z"},
             {"message_id": "m_cron", "channel_id": "chan_cook", "author_account_uuid": None, "author_routine_id": "trig_1", "text": "Unanswered automated heartbeat ping." * 10, "created_at": "2026-12-15T07:17:00Z"},
         ]
     }))
@@ -216,7 +222,7 @@ with zipfile.ZipFile(base / "claude_code_cloud-000.zip", "w") as zf:
     }))
 PY
 
-summary="$(python3 "$MIGRATE_PY" "$tmp/export" --out "$tmp/out")" || fail "migrate.py run 1 failed"
+summary="$(uv run --script "$MIGRATE_PY" "$tmp/export" --out "$tmp/out")" || fail "migrate.py run 1 failed"
 kept="$(echo "$summary" | grep -o '[0-9]* kept' | awk '{print $1}')"
 dropped="$(echo "$summary" | grep -o '[0-9]* dropped' | awk '{print $1}')"
 projs="$(echo "$summary" | grep -o '[0-9]* projects' | awk '{print $1}')"
@@ -228,14 +234,24 @@ if assert_number "migrate kept" "$kept" \
   [ "$kept" = "2" ] || fail "expected 2 kept threads, got $kept ($summary)"
   [ "$dropped" = "3" ] || fail "expected 3 dropped threads, got $dropped ($summary)"
   [ "$projs" = "1" ] || fail "expected 1 merged project, got $projs ($summary)"
-  [ "$mems" = "2" ] || fail "expected 2 secret-clean memory candidates, got $mems ($summary)"
+  [ "$mems" = "3" ] || fail "expected 3 secret-clean memory candidates, got $mems ($summary)"
 fi
 grep -q "Use chicken breast" "$tmp/out/projects/cooking/AGENTS.md" || fail "missing p1 instructions"
 grep -q "Market Basket #36" "$tmp/out/projects/cooking/AGENTS.md" || fail "missing merged p2 instructions"
-[ -f "$tmp/out/projects/cooking/knowledge/house-rules.md" ] || fail "missing extracted project doc"
+grep -q 'knowledge/nested/house-rules.md' "$tmp/out/projects/cooking/AGENTS.md" || fail "missing nested doc reference"
+[ -f "$tmp/out/projects/cooking/knowledge/nested/house-rules.md" ] || fail "missing extracted nested project doc"
+grep -q "Messages:\*\* 3" "$tmp/out/groups/cooking.md" || fail "coalesced timeline reply m3 missing from channel thread"
+[ ! -f "$tmp/escape.md" ] && [ -f "$tmp/out/memory-files/escape.md" ] || fail "traversal path was not contained in memory-files"
+grep -q '\\\\|' "$tmp/out/memories.jsonl" && fail "memories.jsonl escaped pipe outside markdown table"
 [ -f "$tmp/out/routines.md" ] || fail "missing routines.md"
 grep -q "ghp_" "$tmp/out/memories.jsonl" && fail "secret leaked into memories.jsonl"
 grep -q "claude:conv:c-banter" "$tmp/out/dropped.md" || fail "dropped.md missing banter audit line"
+
+# Also verify unzipped directory exports preserve projects/ and memories/ prefixes
+mkdir -p "$tmp/unzipped"
+for z in "$tmp/export"/*.zip; do unzip -q "$z" -d "$tmp/unzipped"; done
+uz_summary="$(uv run --script "$MIGRATE_PY" "$tmp/unzipped" --out "$tmp/uz_out")" || fail "unzipped migrate failed"
+[ "$uz_summary" = "$summary" ] || fail "unzipped export summary '$uz_summary' != zipped '$summary'"
 
 # Refine curation.json: rescue c-short and add cooking topic rule, then verify byte-identical idempotency
 python3 - "$tmp/out/curation.json" <<'PY'
@@ -244,13 +260,13 @@ import sys
 from pathlib import Path
 
 p = Path(sys.argv[1])
-cur = json.loads(p.read_text())
+cur = json.loads(p.read_text(encoding="utf-8"))
 cur["keep_ids"] = ["claude:conv:c-short"]
 cur["topic_rules"] = [{"group": "cooking", "keywords": ["swiss chicken", "recipe"]}]
-p.write_text(json.dumps(cur, indent=2) + "\n")
+p.write_text(json.dumps(cur, indent=2) + "\n", encoding="utf-8")
 PY
 
-summary2="$(python3 "$MIGRATE_PY" "$tmp/export" --out "$tmp/out")" || fail "migrate.py run 2 failed"
+summary2="$(uv run --script "$MIGRATE_PY" "$tmp/export" --out "$tmp/out")" || fail "migrate.py run 2 failed"
 kept2="$(echo "$summary2" | grep -o '[0-9]* kept' | awk '{print $1}')"
 if assert_number "migrate kept after curation" "$kept2"; then
   [ "$kept2" = "3" ] || fail "expected 3 kept threads after rescue, got $kept2 ($summary2)"
@@ -262,7 +278,7 @@ file_count="$(printf '%s\n' "$snap1" | grep -c '^[0-9a-f]')"
 if assert_number "snapshot file count" "$file_count"; then
   [ "$file_count" -ge 8 ] || fail "expected >=8 output files in snapshot, got $file_count"
 fi
-python3 "$MIGRATE_PY" "$tmp/export" --out "$tmp/out" >/dev/null || fail "migrate.py run 3 failed"
+uv run --script "$MIGRATE_PY" "$tmp/export" --out "$tmp/out" >/dev/null || fail "migrate.py run 3 failed"
 snap2="$(cd "$tmp/out" && find . -type f | sort | while IFS= read -r f; do shasum -a 256 "$f"; done)"
 [ "$snap1" = "$snap2" ] || fail "migrate.py re-run was not byte-identical"
 rm -rf "$tmp"
@@ -295,9 +311,9 @@ Path(sys.argv[1]).write_text(json.dumps([
             "n1": {"message": {"author": {"role": "user"}, "create_time": 1765001000, "content": {"parts": ["hi"]}}},
         },
     },
-]))
+]), encoding="utf-8")
 PY
-gpt_out="$(python3 "$MIGRATE_PY" "$tmp/conversations.json" --out "$tmp/out")" || fail "ChatGPT migrate failed"
+gpt_out="$(uv run --script "$MIGRATE_PY" "$tmp/conversations.json" --out "$tmp/out")" || fail "ChatGPT migrate failed"
 gpt_kept="$(echo "$gpt_out" | grep -o '[0-9]* kept' | awk '{print $1}')"
 if assert_number "chatgpt kept" "$gpt_kept"; then
   [ "$gpt_kept" = "1" ] || fail "expected 1 kept ChatGPT thread, got $gpt_kept ($gpt_out)"

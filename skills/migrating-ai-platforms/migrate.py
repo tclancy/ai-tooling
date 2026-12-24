@@ -96,7 +96,7 @@ class ExportBundle:
     projects: dict[str, ProjectRecord] = dc.field(default_factory=dict)
     threads: list[ThreadRecord] = dc.field(default_factory=list)
     memory_files: list[tuple[str, str, str]] = dc.field(default_factory=list)
-    global_memory: str = ""
+    global_memories: list[str] = dc.field(default_factory=list)
     routines: list[dict] = dc.field(default_factory=list)
 
 
@@ -107,10 +107,35 @@ def slugify(text: str) -> str:
 
 def clean_inline(text: str, limit: int = 240) -> str:
     flat = re.sub(r"\s+", " ", (text or "").strip())
-    flat = flat.replace("|", "\\|")
     if len(flat) <= limit:
         return flat
     return flat[: limit - 1].rstrip() + "…"
+
+
+def escape_cell(text: str, limit: int = 80) -> str:
+    return clean_inline(text, limit).replace("|", "\\|")
+
+
+def sanitize_relpath(raw_path: str) -> Path | None:
+    parts = [
+        p
+        for p in Path(raw_path.replace("\\", "/")).parts
+        if p not in ("", "/", ".", "..")
+    ]
+    if not parts:
+        return None
+    return Path(*parts)
+
+
+def safe_join(base_dir: Path, raw_path: str) -> Path | None:
+    rel = sanitize_relpath(raw_path)
+    if rel is None:
+        return None
+    base_resolved = base_dir.resolve()
+    candidate = (base_resolved / rel).resolve()
+    if not candidate.is_relative_to(base_resolved):
+        return None
+    return candidate
 
 
 def iso_from_epoch(val: float | None) -> str:
@@ -121,30 +146,46 @@ def iso_from_epoch(val: float | None) -> str:
 
 
 def iter_json_blobs(input_path: Path):
-    paths = [input_path] if input_path.is_file() else sorted(input_path.iterdir())
-    for p in paths:
-        if p.suffix == ".zip" and zipfile.is_zipfile(p):
-            with zipfile.ZipFile(p) as zf:
+    if input_path.is_file():
+        if input_path.suffix == ".zip" and zipfile.is_zipfile(input_path):
+            with zipfile.ZipFile(input_path) as zf:
                 for name in sorted(zf.namelist()):
                     if name.endswith(".json"):
-                        yield name, json.loads(zf.read(name))
-        elif p.is_dir():
-            for sub in sorted(p.rglob("*.json")):
-                if sub.name != "curation.json":
-                    yield sub.relative_to(p).as_posix(), json.loads(sub.read_text())
-        elif p.suffix == ".json" and p.name != "curation.json":
-            yield p.name, json.loads(p.read_text())
+                        yield name, json.loads(zf.read(name).decode("utf-8"))
+        elif input_path.suffix == ".json" and input_path.name != "curation.json":
+            yield input_path.name, json.loads(input_path.read_text(encoding="utf-8"))
+        return
+
+    for zpath in sorted(input_path.glob("*.zip")):
+        if zipfile.is_zipfile(zpath):
+            with zipfile.ZipFile(zpath) as zf:
+                for name in sorted(zf.namelist()):
+                    if name.endswith(".json"):
+                        yield name, json.loads(zf.read(name).decode("utf-8"))
+    for jpath in sorted(input_path.rglob("*.json")):
+        if jpath.name != "curation.json":
+            rel = jpath.relative_to(input_path).as_posix()
+            yield rel, json.loads(jpath.read_text(encoding="utf-8"))
+
+
+def normalize_doc_list(raw_docs: list[dict]) -> list[DocFile]:
+    docs: list[DocFile] = []
+    for idx, d in enumerate(raw_docs):
+        raw_name = (d.get("filename") or "").strip()
+        body = d.get("content") or ""
+        if not raw_name and not body.strip():
+            continue
+        rel = sanitize_relpath(raw_name or f"doc-{idx + 1}.md")
+        if rel is not None:
+            docs.append(DocFile(rel.as_posix(), body))
+    return docs
 
 
 def parse_claude_project(raw: dict, aliases: dict[str, str]) -> ProjectRecord | None:
     name = (raw.get("name") or "").strip()
     desc = (raw.get("description") or "").strip()
     prompt = (raw.get("prompt_template") or "").strip()
-    docs = [
-        DocFile(d.get("filename") or "doc.md", d.get("content") or "")
-        for d in (raw.get("docs") or [])
-        if (d.get("filename") or "").strip() or (d.get("content") or "").strip()
-    ]
+    docs = normalize_doc_list(raw.get("docs") or [])
     if not (name or desc or prompt or docs):
         return None
     canonical = aliases.get(name.lower(), name or f"project-{raw['uuid'][:8]}")
@@ -280,17 +321,19 @@ def parse_channel_threads(
     for msg in sorted(messages, key=lambda m: m.get("created_at") or ""):
         cid = msg.get("channel_id")
         mid = msg.get("message_id") or msg.get("created_at") or "msg"
-        if not cid or not (msg.get("text") or "").strip():
+        if not cid:
             continue
         root = resolve_reply_root(mid, parents)
         created = msg.get("created_at") or ""
         if root == mid and not msg.get("author_routine_id"):
-            prev_root, prev_day = last_tl.get(cid, ("", ""))
-            if prev_root and created[:13] == prev_day:
+            prev_root, prev_hour = last_tl.get(cid, ("", ""))
+            if prev_root and created[:13] == prev_hour:
                 root = prev_root
+                parents[mid] = prev_root
             else:
                 last_tl[cid] = (mid, created[:13])
-        grouped.setdefault((cid, root), []).append(msg)
+        if (msg.get("text") or "").strip():
+            grouped.setdefault((cid, root), []).append(msg)
     return [
         build_channel_thread(cid, root, names.get(cid) or cid, cmsgs)
         for (cid, root), cmsgs in sorted(grouped.items())
@@ -298,16 +341,25 @@ def parse_channel_threads(
     ]
 
 
+def is_segment_match(rel_name: str, folder: str) -> bool:
+    parts = rel_name.split("/")
+    return len(parts) >= 2 and folder in parts[:-1]
+
+
 def ingest_blob(
     name: str, data, bundle: ExportBundle, aliases: dict[str, str], cloud: dict
 ):
-    if name.startswith("projects/") and isinstance(data, dict) and "uuid" in data:
+    if is_segment_match(name, "projects") and isinstance(data, dict) and "uuid" in data:
         proj = parse_claude_project(data, aliases)
         if proj:
             bundle.projects[proj.uuid] = proj
-    elif name.startswith("memories/") and isinstance(data, dict):
-        bundle.global_memory = (data.get("conversations_memory") or "").strip()
-        cloud["project_memories"] = data.get("project_memories") or {}
+    elif is_segment_match(name, "memories") and isinstance(data, dict):
+        gm = (data.get("conversations_memory") or "").strip()
+        if gm and gm not in bundle.global_memories:
+            bundle.global_memories.append(gm)
+        cloud.setdefault("project_memories", {}).update(
+            data.get("project_memories") or {}
+        )
         for mf in data.get("memory_files") or []:
             if isinstance(mf, dict) and mf.get("path") and mf.get("content"):
                 bundle.memory_files.append(
@@ -318,14 +370,14 @@ def ingest_blob(
             bundle.threads.extend(parse_claude_conversation(item) for item in data)
         elif "mapping" in data[0]:
             bundle.threads.extend(parse_chatgpt_conversation(item) for item in data)
-    elif isinstance(data, dict) and "claude_code_cloud" in data:
+    elif isinstance(data, dict) and isinstance(data.get("claude_code_cloud"), list):
         payload = data["claude_code_cloud"]
         if name.endswith("channels.json"):
-            cloud["channels"] = payload
+            cloud.setdefault("channels", []).extend(payload)
         elif name.endswith("messages.json"):
-            cloud["messages"] = payload
+            cloud.setdefault("messages", []).extend(payload)
         elif name.endswith("routines.json"):
-            bundle.routines = [r for r in payload if isinstance(r, dict)]
+            bundle.routines.extend(r for r in payload if isinstance(r, dict))
 
 
 def attach_project_memories(bundle: ExportBundle, project_memories: dict[str, str]):
@@ -335,7 +387,11 @@ def attach_project_memories(bundle: ExportBundle, project_memories: dict[str, st
     for path, content, _ in bundle.memory_files:
         m = re.match(r"^/projects/([^/]+)/(.+)$", path)
         if m and m.group(1) in bundle.projects:
-            bundle.projects[m.group(1)].notes.append(DocFile(m.group(2), content))
+            rel = sanitize_relpath(m.group(2))
+            if rel is not None:
+                bundle.projects[m.group(1)].notes.append(
+                    DocFile(rel.as_posix(), content)
+                )
 
 
 def merge_projects_by_slug(
@@ -374,9 +430,11 @@ def load_curation(out_dir: Path) -> dict:
     curation_path = out_dir / "curation.json"
     if not curation_path.exists():
         out_dir.mkdir(parents=True, exist_ok=True)
-        curation_path.write_text(json.dumps(DEFAULT_CURATION, indent=2) + "\n")
+        curation_path.write_text(
+            json.dumps(DEFAULT_CURATION, indent=2) + "\n", encoding="utf-8"
+        )
         return dict(DEFAULT_CURATION)
-    loaded = json.loads(curation_path.read_text())
+    loaded = json.loads(curation_path.read_text(encoding="utf-8"))
     merged = dict(DEFAULT_CURATION)
     merged.update(loaded)
     return merged
@@ -463,13 +521,14 @@ def build_memory_candidates(
 ) -> list[MemoryCandidate]:
     by_key: dict[tuple[str, str], MemoryCandidate] = {}
     for path, content, updated_at in sorted(bundle.memory_files):
-        if path.endswith("/index.md") or SECRET_RE.search(content):
+        rel = sanitize_relpath(path)
+        if rel is None or rel.name == "index.md" or SECRET_RE.search(content):
             continue
         meta, body = parse_frontmatter(content)
         if len(body) < 40:
             continue
         scope, mtype = classify_memory_path(path, slug_by_uuid)
-        stem = Path(path).stem
+        stem = rel.stem
         raw_title = meta.get("name") or stem.replace("-", " ")
         title = clean_inline(
             f"{scope}: {raw_title}" if scope != "everywhere" else raw_title, 76
@@ -477,7 +536,7 @@ def build_memory_candidates(
         hook = clean_inline(meta.get("description") or body.splitlines()[0], 140)
         slug = slugify(f"{scope}-{stem}" if scope != "everywhere" else stem)
         cand = MemoryCandidate(
-            source_id=f"claude:memfile:{path}",
+            source_id=f"claude:memfile:/{rel.as_posix()}",
             slug=slug,
             scope=scope,
             mem_type=mtype,
@@ -514,16 +573,19 @@ def write_projects(out_dir: Path, merged_projects: dict[str, ProjectRecord]):
     for slug, proj in sorted(merged_projects.items()):
         pdir = out_dir / "projects" / slug
         pdir.mkdir(parents=True, exist_ok=True)
-        (pdir / "AGENTS.md").write_text(render_project_agents_md(proj))
+        (pdir / "AGENTS.md").write_text(
+            render_project_agents_md(proj), encoding="utf-8"
+        )
         for doc in proj.docs:
-            dest = pdir / "knowledge" / Path(doc.filename).name
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(doc.content.rstrip() + "\n")
+            dest = safe_join(pdir / "knowledge", doc.filename)
+            if dest is not None:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(doc.content.rstrip() + "\n", encoding="utf-8")
         for note in proj.notes:
-            rel = Path(note.filename.lstrip("/"))
-            dest = pdir / "notes" / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(note.content.rstrip() + "\n")
+            dest = safe_join(pdir / "notes", note.filename)
+            if dest is not None:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(note.content.rstrip() + "\n", encoding="utf-8")
 
 
 def write_groups(out_dir: Path, grouped: dict[str, list[ThreadRecord]]):
@@ -546,7 +608,9 @@ def write_groups(out_dir: Path, grouped: dict[str, list[ThreadRecord]]):
             if t.closing:
                 lines.append(f"- **Last reply:** {t.closing}")
             lines.append("")
-        (gdir / f"{group}.md").write_text("\n".join(lines).rstrip() + "\n")
+        (gdir / f"{group}.md").write_text(
+            "\n".join(lines).rstrip() + "\n", encoding="utf-8"
+        )
 
 
 def write_dropped(out_dir: Path, dropped: list[tuple[ThreadRecord, str]]):
@@ -562,11 +626,12 @@ def write_dropped(out_dir: Path, dropped: list[tuple[ThreadRecord, str]]):
         "|---|---|---:|---:|---|---|",
     ]
     for t, reason in ordered:
-        title = clean_inline(t.title, 80)
+        title = escape_cell(t.title, 80)
+        rcell = escape_cell(reason, 60)
         lines.append(
-            f"| {t.created_at[:10]} | `{t.source_id}` | {t.msg_count} | {t.char_count} | {reason} | {title} |"
+            f"| {t.created_at[:10]} | `{t.source_id}` | {t.msg_count} | {t.char_count} | {rcell} | {title} |"
         )
-    (out_dir / "dropped.md").write_text("\n".join(lines) + "\n")
+    (out_dir / "dropped.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def write_memories_and_routines(
@@ -574,28 +639,38 @@ def write_memories_and_routines(
     bundle: ExportBundle,
     candidates: list[MemoryCandidate],
 ):
-    if bundle.global_memory:
-        (out_dir / "global-memory.md").write_text(bundle.global_memory + "\n")
+    if bundle.global_memories:
+        (out_dir / "global-memory.md").write_text(
+            "\n\n---\n\n".join(bundle.global_memories) + "\n", encoding="utf-8"
+        )
     for path, content, _ in sorted(bundle.memory_files):
-        dest = out_dir / "memory-files" / path.lstrip("/")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(content.rstrip() + "\n")
+        dest = safe_join(out_dir / "memory-files", path)
+        if dest is not None:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content.rstrip() + "\n", encoding="utf-8")
     jsonl_lines = [json.dumps(dc.asdict(c), sort_keys=True) for c in candidates]
     (out_dir / "memories.jsonl").write_text(
-        ("\n".join(jsonl_lines) + "\n") if jsonl_lines else ""
+        ("\n".join(jsonl_lines) + "\n") if jsonl_lines else "", encoding="utf-8"
     )
     if bundle.routines:
+        seen_routines: dict[str, dict] = {}
+        for idx, r in enumerate(bundle.routines):
+            rid = r.get("routine_id") or f"routine-{idx}"
+            seen_routines[rid] = r
         lines = ["# Exported Routines", ""]
-        for r in sorted(bundle.routines, key=lambda x: x.get("routine_id") or ""):
+        for rid in sorted(seen_routines):
+            r = seen_routines[rid]
             sched = (r.get("schedule") or {}).get("cron") or "manual"
             state = "enabled" if r.get("enabled") else "disabled"
-            lines.append(f"## {r.get('name') or r.get('routine_id')} ({state})")
+            lines.append(f"## {r.get('name') or rid} ({state})")
             lines.append("")
             lines.append(f"- **Schedule:** `{sched}`")
             if r.get("prompt"):
                 lines.append(f"- **Prompt:** {clean_inline(r['prompt'], 500)}")
             lines.append("")
-        (out_dir / "routines.md").write_text("\n".join(lines).rstrip() + "\n")
+        (out_dir / "routines.md").write_text(
+            "\n".join(lines).rstrip() + "\n", encoding="utf-8"
+        )
 
 
 def write_index(
@@ -627,12 +702,12 @@ def write_index(
         )
         for slug, proj in sorted(merged_projects.items()):
             lines.append(
-                f"| {clean_inline(proj.name, 60)} | `{slug}` | [projects/{slug}/AGENTS.md](projects/{slug}/AGENTS.md) |"
+                f"| {escape_cell(proj.name, 60)} | `{slug}` | [projects/{slug}/AGENTS.md](projects/{slug}/AGENTS.md) |"
             )
-    (out_dir / "INDEX.md").write_text("\n".join(lines) + "\n")
+    (out_dir / "INDEX.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def clean_generated_dirs(out_dir: Path):
+def clean_generated_outputs(out_dir: Path):
     for sub in ("groups", "projects", "memory-files"):
         target = out_dir / sub
         if target.exists():
@@ -641,6 +716,16 @@ def clean_generated_dirs(out_dir: Path):
                     child.unlink()
                 elif child.is_dir():
                     child.rmdir()
+    for fname in (
+        "global-memory.md",
+        "routines.md",
+        "memories.jsonl",
+        "dropped.md",
+        "INDEX.md",
+    ):
+        fpath = out_dir / fname
+        if fpath.is_file():
+            fpath.unlink()
 
 
 def run_migration(
@@ -676,7 +761,7 @@ def run_migration(
             grouped.setdefault(grp, []).append(thread)
 
     candidates = build_memory_candidates(bundle, slug_by_uuid)
-    clean_generated_dirs(out_dir)
+    clean_generated_outputs(out_dir)
     write_projects(out_dir, merged_projects)
     write_groups(out_dir, grouped)
     write_dropped(out_dir, dropped)
