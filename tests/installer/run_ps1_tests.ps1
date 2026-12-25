@@ -11,6 +11,7 @@ function Setup-Scratch {
   Copy-Item -LiteralPath $RepoRoot -Destination $Repo -Recurse
   New-Item -ItemType Directory -Path (Join-Path $H '.claude') -Force | Out-Null
   New-Item -ItemType Directory -Path (Join-Path $H '.codex')  -Force | Out-Null
+  New-Item -ItemType Directory -Path (Join-Path $H '.gemini\config') -Force | Out-Null
   $env:AI_TOOLING_HOME = $H
   $script:Receipt = Join-Path $H '.agents\.ai-tooling-receipt'
 }
@@ -36,6 +37,10 @@ function Expected-Dests {  # independent re-derivation from TSV + globs
     if ($f[1] -ne '-' -and -not (Test-Path -LiteralPath $detect)) { continue }
     if ($f[0] -eq 'skills') {
       Get-ChildItem -LiteralPath (Join-Path $Repo 'skills') -Directory |
+        ForEach-Object { Join-Path $dest $_.Name }
+    } elseif ($f[0] -eq 'bin') {
+      Get-ChildItem -LiteralPath (Join-Path $Repo 'bin') -File |
+        Where-Object { $_.Extension -in '.py', '.cmd' } |
         ForEach-Object { Join-Path $dest $_.Name }
     } else {
       Get-ChildItem -LiteralPath (Join-Path $Repo $f[0]) -Filter *.md -File |
@@ -182,7 +187,11 @@ function Scenario-UninstallLeavesNothing {
   Expected-Dests | ForEach-Object { Assert-Missing $_ }
   Assert-Missing $Receipt
   Assert-Missing (Join-Path $H '.agents')
+  Assert-Missing (Join-Path $H '.local\bin')
+  Assert-Missing (Join-Path $H '.local')
+  Assert-Missing (Join-Path $H '.gemini\config\skills')
   Assert-Exists  (Join-Path $H '.claude')
+  Assert-Exists  (Join-Path $H '.gemini\config')
 }
 
 function Scenario-UninstallDryRun {
@@ -206,12 +215,42 @@ function Scenario-BadTsvRowHardError {
   Assert-Missing (Join-Path $H '.claude\agents')
 }
 
+function Scenario-MemInstalledAcrossHarnesses {
+  Setup-Scratch
+  Run-Installer
+  Assert-Rc 0
+  Assert-Exists (Join-Path $H '.local\bin\mem.py')
+  Assert-Exists (Join-Path $H '.local\bin\mem.cmd')
+  Assert-Exists (Join-Path $H '.agents\skills\mem\SKILL.md')
+  Assert-Exists (Join-Path $H '.claude\skills\mem\SKILL.md')
+  Assert-Exists (Join-Path $H '.gemini\config\skills\mem\SKILL.md')
+  Assert-Exists (Join-Path $H '.codex\prompts\mem.md')
+  # Re-run is idempotent across Claude Code + Antigravity
+  Run-Installer
+  Assert-Rc 0
+  Assert-Exists (Join-Path $H '.local\bin\mem.cmd')
+  Assert-Exists (Join-Path $H '.gemini\config\skills\mem\SKILL.md')
+}
+
+function Scenario-AbsentHarnessSkipped {
+  Setup-Scratch
+  Remove-Item -LiteralPath (Join-Path $H '.gemini') -Recurse -Force
+  Run-Installer
+  Assert-Rc 0
+  Assert-Contains 'not found'
+  Assert-Missing (Join-Path $H '.gemini\config\skills')
+  Assert-Exists  (Join-Path $H '.claude\skills\mem\SKILL.md')
+  Assert-Exists  (Join-Path $H '.local\bin\mem.cmd')
+}
+
 $scenarios = @(
   'Scenario-DryRunTouchesNothing', 'Scenario-FreshInstall',
   'Scenario-RerunIdempotent', 'Scenario-RenameCleansOrphan',
   'Scenario-ForeignDestSkippedThenForced',
   'Scenario-UninstallLeavesNothing', 'Scenario-UninstallDryRun',
-  'Scenario-BadTsvRowHardError'
+  'Scenario-BadTsvRowHardError',
+  'Scenario-MemInstalledAcrossHarnesses',
+  'Scenario-AbsentHarnessSkipped'
 )
 if (Can-Symlink) {
   $scenarios += @(

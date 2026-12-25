@@ -1,7 +1,7 @@
 #!/bin/bash
 # ai-tooling installer — Linux, macOS, Git Bash.
 # What-goes-where lives in harnesses.tsv; what-goes is discovered by
-# globbing skills/ agents/ commands/. Spec:
+# globbing skills/ agents/ commands/ bin/. Spec:
 # docs/superpowers/specs/2026-07-08-installer-design.md
 set -euo pipefail
 
@@ -79,7 +79,7 @@ all_dests() {
     [ -n "$detect" ] && [ -n "$dest" ] \
       || die "harnesses.tsv: malformed row: '$content' (need 3 tab-separated fields)"
     case "$content" in
-      skills|agents|commands) : ;;
+      skills|agents|commands|bin) : ;;
       *) die "harnesses.tsv: unknown content type '$content'" ;;
     esac
     printf '%s\n' "$(expand_tilde "$dest")"
@@ -139,6 +139,11 @@ units() {  # $1 = content type; stdout: name<TAB>absolute_source
       for f in "$REPO_DIR/$1"/*.md; do
         [ -f "$f" ] || continue
         printf '%s\t%s\n' "$(basename "$f")" "$f"
+      done ;;
+    bin)
+      for f in "$REPO_DIR"/bin/*.py; do
+        [ -f "$f" ] || continue
+        printf '%s\t%s\n' "$(basename "$f" .py)" "$f"
       done ;;
     *) die "harnesses.tsv: unknown content type '$1'" ;;
   esac

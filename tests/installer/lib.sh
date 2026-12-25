@@ -10,7 +10,7 @@ setup_scratch() {
   REPO="$SCRATCH/repo"
   H="$SCRATCH/home"
   cp -R "$REPO_ROOT" "$REPO"
-  mkdir -p "$H/.claude" "$H/.codex"   # activate both harness rows
+  mkdir -p "$H/.claude" "$H/.codex" "$H/.gemini/config"  # activate harness rows
   export AI_TOOLING_HOME="$H"
 }
 
@@ -36,6 +36,10 @@ expected_dests() {
       skills) for p in "$REPO"/skills/*/; do
                 [ -d "$p" ] || continue
                 p="${p%/}"; printf '%s\n' "$dest/$(basename "$p")"
+              done ;;
+      bin)    for p in "$REPO"/bin/*.py; do
+                [ -f "$p" ] || continue
+                printf '%s\n' "$dest/$(basename "$p" .py)"
               done ;;
       *)      for p in "$REPO/$content"/*.md; do
                 [ -f "$p" ] || continue
