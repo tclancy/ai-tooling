@@ -1070,14 +1070,12 @@ def place(
     conn: sqlite3.Connection | None, repo: str, slug: str, seen: set[tuple[str, str]]
 ) -> tuple[str, sqlite3.Row | None]:
     """Resolve the target slug and existing row (if updating) within one import run."""
-    if (repo, slug) not in seen:
-        return slug, _existing_row(conn, repo, slug)
+    candidate = slug
     number = 2
-    while (repo, f"{slug}-{number}") in seen or _existing_row(
-        conn, repo, f"{slug}-{number}"
-    ):
+    while (repo, candidate) in seen:
+        candidate = f"{slug}-{number}"
         number += 1
-    return f"{slug}-{number}", None
+    return candidate, _existing_row(conn, repo, candidate)
 
 
 def _row_matches(existing: sqlite3.Row, memory: dict[str, Any]) -> bool:
@@ -1180,19 +1178,10 @@ def _import_memory_record(
         scope = EVERYWHERE if memory["scope"] == "everywhere" else memory["scope"]
     else:
         scope = default_repo
-    slug, existing = place(conn, scope, memory["slug"], seen)
-    if slug != memory["slug"]:
-        tally.notes.append(
-            f"{label}: the slug {memory['slug']!r} was taken in this run; "
-            f"imported as {slug!r}"
-        )
+    original_slug = memory["slug"]
+    slug, existing = place(conn, scope, original_slug, seen)
     memory["slug"] = slug
     seen.add((scope, slug))
-    if len(memory["body"]) > LARGE_BODY:
-        tally.notes.append(
-            f"{label}: imported, though its body is "
-            f"{len(memory['body']):,} characters; is it a memory?"
-        )
     if dry_run or conn is None:
         if existing is None:
             outcome = "imported"
@@ -1202,6 +1191,16 @@ def _import_memory_record(
             outcome = "updated"
     else:
         outcome = store_imported(conn, scope, memory, existing)
+    if slug != original_slug and outcome != "unchanged":
+        tally.notes.append(
+            f"{label}: the slug {original_slug!r} was taken in this run; "
+            f"{outcome} as {slug!r}"
+        )
+    if len(memory["body"]) > LARGE_BODY and outcome != "unchanged":
+        tally.notes.append(
+            f"{label}: {outcome}, though its body is "
+            f"{len(memory['body']):,} characters; is it a memory?"
+        )
     tally.count(outcome)
 
 

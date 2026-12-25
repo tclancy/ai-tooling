@@ -17,6 +17,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MEM_SCRIPT = REPO_ROOT / "bin" / "mem.py"
+MEM_CMD = REPO_ROOT / "bin" / "mem.cmd"
 SKILL_DOC = REPO_ROOT / "skills" / "mem" / "SKILL.md"
 
 
@@ -842,6 +843,123 @@ class TestImportAndHooks(MemTestBase):
         self.assertIn("3 unchanged", r2)
         self.assertEqual(self.h.rows("SELECT count(*) FROM memories")[0][0], 3)
 
+    def test_idempotent_import_with_colliding_slugs(self) -> None:
+        # JSON export with three items colliding on the same (scope, slug)
+        export = Path(self._tmp.name) / "colliding.json"
+        payload = {
+            "memories": [
+                {
+                    "title": "Shared Rule",
+                    "hook": "First rule",
+                    "body": "Body one.",
+                    "type": "feedback",
+                    "scope": "everywhere",
+                },
+                {
+                    "title": "Shared Rule",
+                    "hook": "Second rule",
+                    "body": "Body two.",
+                    "type": "feedback",
+                    "scope": "everywhere",
+                },
+                {
+                    "title": "Shared Rule",
+                    "hook": "Third rule",
+                    "body": "Body three.",
+                    "type": "feedback",
+                    "scope": "everywhere",
+                },
+            ]
+        }
+        export.write_text(json.dumps(payload), encoding="utf-8")
+
+        r1 = self.h.run("import", "--from", str(export)).stdout
+        self.assertIn("3 imported", r1)
+        self.assertEqual(
+            self.h.rows("SELECT slug, body FROM memories ORDER BY slug"),
+            [
+                ("shared-rule", "Body one."),
+                ("shared-rule-2", "Body two."),
+                ("shared-rule-3", "Body three."),
+            ],
+        )
+
+        # Dry run and real re-run must be idempotent (no shared-rule-4/5/6)
+        dry = self.h.run("import", "--from", str(export), "--dry-run").stdout
+        self.assertIn("0 imported", dry)
+        self.assertIn("3 unchanged", dry)
+
+        r2 = self.h.run("import", "--from", str(export)).stdout
+        self.assertIn("0 imported", r2)
+        self.assertIn("0 updated", r2)
+        self.assertIn("3 unchanged", r2)
+        self.assertEqual(
+            self.h.rows("SELECT slug, body FROM memories ORDER BY slug"),
+            [
+                ("shared-rule", "Body one."),
+                ("shared-rule-2", "Body two."),
+                ("shared-rule-3", "Body three."),
+            ],
+        )
+
+        # Editing the second colliding item updates shared-rule-2 in place
+        payload["memories"][1]["body"] = "Body two revised."
+        export.write_text(json.dumps(payload), encoding="utf-8")
+        r3 = self.h.run("import", "--from", str(export)).stdout
+        self.assertIn("0 imported", r3)
+        self.assertIn("1 updated", r3)
+        self.assertIn("2 unchanged", r3)
+        self.assertEqual(
+            self.h.rows("SELECT slug, body FROM memories ORDER BY slug"),
+            [
+                ("shared-rule", "Body one."),
+                ("shared-rule-2", "Body two revised."),
+                ("shared-rule-3", "Body three."),
+            ],
+        )
+
+        # Unarchived directory (--no-archive) with colliding Markdown files
+        folder = Path(self._tmp.name) / "unarchived"
+        folder.mkdir()
+        (folder / "a.md").write_text(
+            _memory_md("duplicate_note", "project", "Alpha body."),
+            encoding="utf-8",
+        )
+        (folder / "b.md").write_text(
+            _memory_md("duplicate_note", "project", "Beta body."),
+            encoding="utf-8",
+        )
+
+        d1 = self.h.run(
+            "import", "--no-archive", "--from", str(folder), "--scope", "demo"
+        ).stdout
+        self.assertIn("2 imported", d1)
+        self.assertEqual(
+            self.h.rows(
+                "SELECT slug, body FROM memories WHERE repo = 'demo' ORDER BY slug"
+            ),
+            [
+                ("duplicate-note", "Alpha body."),
+                ("duplicate-note-2", "Beta body."),
+            ],
+        )
+
+        d2 = self.h.run(
+            "import", "--no-archive", "--from", str(folder), "--scope", "demo"
+        ).stdout
+        self.assertIn("0 imported", d2)
+        self.assertIn("0 updated", d2)
+        self.assertIn("2 unchanged", d2)
+        self.assertEqual(
+            self.h.rows(
+                "SELECT slug, body FROM memories WHERE repo = 'demo' ORDER BY slug"
+            ),
+            [
+                ("duplicate-note", "Alpha body."),
+                ("duplicate-note-2", "Beta body."),
+            ],
+        )
+
     def test_hook_claude_code_and_antigravity_formats(self) -> None:
         repo = self.h.make_repo("hookrepo")
         self.h.add("Hooked memory", kind="project", cwd=repo)
@@ -903,6 +1021,75 @@ class TestImportAndHooks(MemTestBase):
             "mem hook failed:",
             err_json["injectSteps"][0]["systemMessage"]["systemMessage"],
         )
+
+
+class TestWindowsWrapper(MemTestBase):
+    def test_cmd_wrapper_disables_delayed_expansion(self) -> None:
+        script = MEM_CMD.read_text(encoding="utf-8")
+        self.assertNotRegex(
+            script,
+            r"(?i)EnableDelayedExpansion",
+            "bin/mem.cmd must not enable DelayedExpansion (it corrupts '!' in %*)",
+        )
+        self.assertRegex(
+            script,
+            r"(?im)^\s*setlocal\s+DisableDelayedExpansion\s*$",
+            "bin/mem.cmd must explicitly disable DelayedExpansion",
+        )
+        self.assertNotIn(
+            "!ERRORLEVEL!",
+            script.upper(),
+            "bin/mem.cmd must not rely on delayed-expansion !ERRORLEVEL!",
+        )
+        self.assertIn("%*", script)
+        self.assertIn("exit /b %ERRORLEVEL%", script)
+
+        if sys.platform == "win32":
+            # Execute via cmd.exe /v:on so DelayedExpansion starts ON in the caller
+            add = subprocess.run(
+                [
+                    "cmd.exe",
+                    "/v:on",
+                    "/c",
+                    str(MEM_CMD),
+                    "add",
+                    "--scope",
+                    "everywhere",
+                    "--type",
+                    "feedback",
+                    "--title",
+                    "Bang test",
+                    "--hook",
+                    "Preserve bangs!",
+                    "--body",
+                    "Watch out! Use != carefully!",
+                ],
+                check=False,
+                cwd=str(self.h.projects),
+                capture_output=True,
+                text=True,
+                env=self.h.env,
+                timeout=60,
+            )
+            self.assertEqual(add.returncode, 0, add.stderr)
+            sql = subprocess.run(
+                [
+                    "cmd.exe",
+                    "/v:on",
+                    "/c",
+                    str(MEM_CMD),
+                    "sql",
+                    "SELECT body FROM memories WHERE repo != 'other'",
+                ],
+                check=False,
+                cwd=str(self.h.projects),
+                capture_output=True,
+                text=True,
+                env=self.h.env,
+                timeout=60,
+            )
+            self.assertEqual(sql.returncode, 0, sql.stderr)
+            self.assertIn("Watch out! Use != carefully!", sql.stdout)
 
 
 class TestSkillDocParity(unittest.TestCase):

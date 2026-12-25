@@ -225,6 +225,43 @@ function Scenario-MemInstalledAcrossHarnesses {
   Assert-Exists (Join-Path $H '.claude\skills\mem\SKILL.md')
   Assert-Exists (Join-Path $H '.gemini\config\skills\mem\SKILL.md')
   Assert-Exists (Join-Path $H '.codex\prompts\mem.md')
+  # Smoke-test installed mem.cmd including '!' preservation when Python 3 is available
+  $memCmd = Join-Path $H '.local\bin\mem.cmd'
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  $hasPy = $false
+  foreach ($probe in @(@('py', '-3', '-V'), @('python', '-V'), @('python3', '-V'))) {
+    if (Get-Command $probe[0] -ErrorAction SilentlyContinue) {
+      & $probe[0] $probe[1..($probe.Length - 1)] 2>&1 | Out-Null
+      if ($LASTEXITCODE -eq 0) { $hasPy = $true; break }
+    }
+  }
+  $ErrorActionPreference = $prevEap
+  if ($hasPy) {
+    $prevMemHome = $env:MEM_HOME
+    $prevUnattended = $env:MEM_UNATTENDED_ENV
+    $prevReadOnly = $env:MEM_READ_ONLY
+    try {
+      $env:MEM_HOME = Join-Path $Scratch 'memdata'
+      $env:MEM_UNATTENDED_ENV = ' '
+      $env:MEM_READ_ONLY = '0'
+      $ErrorActionPreference = 'Continue'
+      $addOut = (& $memCmd add --scope everywhere --type user --title Smoke --hook 'Bang! hook' --body 'Bang! Check != ok.' 2>&1 | Out-String)
+      $addRc = $LASTEXITCODE
+      $sqlOut = (& $memCmd sql "SELECT body FROM memories WHERE repo != 'other'" 2>&1 | Out-String)
+      $sqlRc = $LASTEXITCODE
+      $ErrorActionPreference = $prevEap
+      if ($addRc -ne 0) { A-Fail "installed mem.cmd add rc=${addRc}: $addOut" }
+      if ($addOut -notlike '*added #1 smoke (everywhere)*') { A-Fail "mem.cmd add output: $addOut" }
+      if ($sqlRc -ne 0) { A-Fail "installed mem.cmd sql rc=${sqlRc}: $sqlOut" }
+      if ($sqlOut -notlike '*Bang! Check != ok.*') { A-Fail "mem.cmd mangled exclamation marks: $sqlOut" }
+    } finally {
+      $ErrorActionPreference = $prevEap
+      $env:MEM_HOME = $prevMemHome
+      $env:MEM_UNATTENDED_ENV = $prevUnattended
+      $env:MEM_READ_ONLY = $prevReadOnly
+    }
+  }
   # Re-run is idempotent across Claude Code + Antigravity
   Run-Installer
   Assert-Rc 0
