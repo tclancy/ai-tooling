@@ -126,6 +126,10 @@ scenario_uninstall_leaves_nothing() {
   assert_missing "$H/.claude/skills"     # created by us -> pruned
   assert_exists  "$H/.claude"            # pre-existing -> untouched
   assert_exists  "$H/.codex"             # pre-existing -> untouched
+  assert_exists  "$H/.gemini/config"     # pre-existing -> untouched
+  assert_missing "$H/.gemini/config/skills"
+  assert_missing "$H/.local/bin"
+  assert_missing "$H/.local"
 }
 
 scenario_uninstall_skips_foreign_link() {
@@ -192,6 +196,43 @@ scenario_link_uninstall_clean() {
   assert_exists  "$H/.claude"            # pre-existing -> untouched
 }
 
+scenario_mem_installed_across_harnesses() {
+  setup_scratch
+  run_installer
+  assert_rc 0
+  assert_exists "$H/.local/bin/mem"
+  [ -x "$H/.local/bin/mem" ] || fail "installed mem is not executable"
+  assert_exists "$H/.agents/skills/mem/SKILL.md"
+  assert_exists "$H/.claude/skills/mem/SKILL.md"
+  assert_exists "$H/.gemini/config/skills/mem/SKILL.md"
+  assert_exists "$H/.codex/prompts/mem.md"
+  # Installed binary actually runs and writes to isolated MEM_HOME
+  local mem_out
+  mem_out="$(MEM_UNATTENDED_ENV="" MEM_READ_ONLY="" MEM_HOME="$SCRATCH/memdata" \
+    "$H/.local/bin/mem" add \
+    --scope everywhere --type user \
+    --title "Smoke" --hook "Installed binary works" --body "End-to-end check." 2>&1)" \
+    || fail "installed mem add failed: $mem_out"
+  assert_contains "added #1 smoke (everywhere)" "$mem_out"
+  # Re-running the installer is idempotent across Claude Code + Antigravity
+  run_installer
+  assert_rc 0
+  assert_exists "$H/.local/bin/mem"
+  assert_exists "$H/.claude/skills/mem/SKILL.md"
+  assert_exists "$H/.gemini/config/skills/mem/SKILL.md"
+}
+
+scenario_absent_harness_skipped() {
+  setup_scratch
+  rm -rf "$H/.gemini"
+  run_installer
+  assert_rc 0
+  assert_contains "skipped: $H/.gemini/config not found" "$OUT"
+  assert_missing "$H/.gemini/config/skills"
+  assert_exists "$H/.claude/skills/mem/SKILL.md"
+  assert_exists "$H/.local/bin/mem"
+}
+
 run_scenarios \
   scenario_dry_run_touches_nothing \
   scenario_fresh_install \
@@ -206,4 +247,6 @@ run_scenarios \
   scenario_uninstall_leaves_replaced_link_dest \
   scenario_uninstall_dry_run \
   scenario_bad_tsv_row_hard_error \
-  scenario_link_uninstall_clean
+  scenario_link_uninstall_clean \
+  scenario_mem_installed_across_harnesses \
+  scenario_absent_harness_skipped
