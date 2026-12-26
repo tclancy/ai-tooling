@@ -31,13 +31,14 @@ jobs:
   bash:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       # Via the same wrapper pre-commit uses, so CI and a local commit exercise
-      # one code path. The wrapper invokes the suite with /bin/bash explicitly:
-      # that is 3.2 on the macOS runner, which is the compatibility target.
+      # one code path. The wrapper invokes the suite with /bin/bash explicitly;
+      # bash 3.2 + BSD userland is covered locally on macOS (macos-latest was
+      # dropped from the matrix after repeated 15-minute runner queue cancellations).
       - run: tests/run-suite.sh tests/installer/run_sh_tests.sh
 
   skills:
