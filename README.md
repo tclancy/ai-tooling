@@ -16,6 +16,7 @@ Cursor, etc.). Harnesses that don't understand a frontmatter key ignore it.
 | `agents/` | Role definitions for subagents — one file per role. The frontmatter pins name, description, and (where supported) model tier and tool access; the body is the role's system prompt. |
 | `skills/` | One folder per skill, entry point `SKILL.md` — step-by-step workflows the orchestrating agent follows. |
 | `commands/` | Thin slash-command wrappers that point at a skill, for harnesses with a separate commands directory. |
+| `bin/` | Self-contained, cross-platform CLI utilities (installed into `~/.local/bin/`). |
 
 ## What's here
 
@@ -94,6 +95,28 @@ interesting content — Tooling is where the estimator's failure modes are
 measured, and they are bad enough to read before quoting a duty cycle to
 anyone. This document has drifted away from the tool before.
 
+### mem
+
+A portable, single-database cross-harness memory tool so Claude Code, Google
+Antigravity, Codex CLI, Gemini CLI, and other agents read and write the same
+local SQLite store (`~/.local/share/mem/mem.db`, `MEM_HOME` override) instead
+of vendor-specific memory folders:
+
+- **`bin/mem.py`** (+ **`bin/mem.cmd`** on Windows) — single self-contained
+  Python 3 script (standard library only, SQLite WAL + FTS5) with `add`,
+  `search`, `get`, `update`, `verify`, `rm`, `index` (budgeted for
+  `SessionStart` hooks with `~YYYY-MM` 90-day staleness markers), `sql`
+  (read-only allow-listed), `import` (idempotent sweep of vendor memory folders
+  and exported JSON), `backup` (`--if-due`), and `hook` (auto-detecting Claude
+  Code plain-text and Google Antigravity `injectSteps` JSON contracts). Refuses
+  secret-shaped writes/imports and supports configurable read-only enforcement
+  for unattended worker sessions (`MEM_READ_ONLY`, `MEM_UNATTENDED_ENV`).
+- **`skills/mem/SKILL.md`** — companion skill teaching agents across harnesses
+  how to query, verify, update, and import memories with `mem`, plus setup
+  snippets for `SessionStart` hooks and global rules.
+- **`commands/mem.md`** — thin `/mem` wrapper for harnesses with a separate
+  commands directory.
+
 ### migrating-ai-platforms
 
 A repeatable, idempotent normalizer for moving projects, custom instructions,
@@ -147,14 +170,17 @@ Routing lives in [`harnesses.tsv`](harnesses.tsv) — content types map to
 destinations per detected harness:
 
 - **Skills** go to `~/.agents/skills/` (the cross-harness location Codex CLI
-  and friends scan) **and** to `~/.claude/skills/` when Claude Code is
-  present — verified 2026-07-08: current Claude Code does *not* read the
-  universal location.
+  and friends scan), `~/.claude/skills/` when Claude Code is present (verified
+  2026-07-08: Claude Code does *not* read `~/.agents/skills/`), and
+  `~/.gemini/config/skills/` when Google Antigravity is present.
 - **Agents** go to `~/.claude/agents/` (Claude Code only).
 - **Commands** go to `~/.codex/prompts/` when Codex CLI is present.
   *Reported but not yet verified against a live Codex install.* No commands
   are installed for Claude Code: skills already register the slash command
   there, and the names would collide.
+- **CLI tools (`bin/`)** go to `~/.local/bin/` unconditionally (`mem` on
+  Linux/macOS/Git Bash; `mem.py` and `mem.cmd` on Windows). Ensure
+  `~/.local/bin` is on your `PATH`.
 
 Installed **copies are owned by the installer** — local edits to them are
 discarded on update and uninstall. To customize content, fork the repo or
@@ -165,8 +191,8 @@ PowerShell's `install.ps1` record paths differently and cannot manage each
 other's installs.
 
 Adding a harness later is one line in `harnesses.tsv`; adding new content
-is zero lines — the installer globs `skills/`, `agents/`, and `commands/`
-at runtime.
+is zero lines — the installer globs `skills/`, `agents/`, `commands/`, and
+`bin/` at runtime.
 
 ## Developing
 

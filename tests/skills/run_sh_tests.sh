@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests for the executable parts of skills/ -- currently diagnosing-house-voltage.
+# Tests for the executable parts of skills/ and bin/ (diagnosing-house-voltage + mem).
 #
 # The load-bearing one is scenario_skill_md_matches_calibrate: SKILL.md quotes
 # ~30 measured figures describing detect.py's failure boundaries, and a document
@@ -372,6 +372,20 @@ fi
 grep -q "chatgpt:conv:gpt-1" "$tmp/out/groups/general.md" || fail "missing chatgpt:conv:gpt-1 in general.md"
 grep -q "chatgpt:conv:gpt-trivial" "$tmp/out/dropped.md" || fail "missing chatgpt:conv:gpt-trivial in dropped.md"
 rm -rf "$tmp"
+
+# --- portable cross-harness memory tool (bin/mem.py) unit & integration tests
+scenario scenario_mem_cli_unit_tests
+if command -v python3 >/dev/null 2>&1; then
+  mem_out="$(python3 -m unittest -v "$REPO/tests/skills/test_mem.py" 2>&1)" \
+    || { echo "$mem_out"; fail "mem unit tests failed"; }
+else
+  mem_out="$(uv run --no-project python -m unittest -v "$REPO/tests/skills/test_mem.py" 2>&1)" \
+    || { echo "$mem_out"; fail "mem unit tests failed"; }
+fi
+mem_ran="$(grep -oE 'Ran [0-9]+ tests?' <<<"$mem_out" | grep -oE '[0-9]+' || true)"
+if assert_number "mem unittest count" "$mem_ran"; then
+  [ "$mem_ran" -ge 10 ] || fail "expected >= 10 mem unit tests, ran $mem_ran"
+fi
 
 if [ "$FAILED" -eq 0 ]; then
   echo "RESULT: ALL PASS"

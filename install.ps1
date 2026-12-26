@@ -35,7 +35,7 @@ function Get-Rows {
     if ($_ -match '^\s*$' -or $_ -match '^#') { return }
     $f = $_ -split "`t"
     if ($f.Count -ne 3 -or -not $f[1] -or -not $f[2]) { Fail-Hard "harnesses.tsv: malformed row: $_" }
-    if ($f[0] -notin @('skills', 'agents', 'commands')) { Fail-Hard "harnesses.tsv: unknown content type '$($f[0])'" }
+    if ($f[0] -notin @('skills', 'agents', 'commands', 'bin')) { Fail-Hard "harnesses.tsv: unknown content type '$($f[0])'" }
     [pscustomobject]@{ Content = $f[0]; Detect = $f[1]; Dest = (Expand-Dest $f[2]) }
   }
 }
@@ -76,6 +76,10 @@ function Get-Units($content) {
     }
     { $_ -in 'agents', 'commands' } {
       Get-ChildItem -LiteralPath (Join-Path $RepoDir $content) -Filter *.md -File -ErrorAction SilentlyContinue
+    }
+    'bin' {
+      Get-ChildItem -LiteralPath (Join-Path $RepoDir 'bin') -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Extension -in '.py', '.cmd' }
     }
     default { Fail-Hard "harnesses.tsv: unknown content type '$content'" }
   }
