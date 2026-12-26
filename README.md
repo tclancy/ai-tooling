@@ -117,6 +117,29 @@ of vendor-specific memory folders:
 - **`commands/mem.md`** — thin `/mem` wrapper for harnesses with a separate
   commands directory.
 
+### migrating-ai-platforms
+
+A repeatable, idempotent normalizer for moving projects, custom instructions,
+memories, and conversation history out of one AI platform's data export and into
+portable local workspaces (`AGENTS.md`, skills, and structured memory records):
+
+- **`skills/migrating-ai-platforms/SKILL.md`** — the three-pass migration
+  workflow: verify you downloaded actual export archives rather than a 24-hour
+  manifest file, run the deterministic normalizer, refine `curation.json` to
+  drop banter and tune topic groups, and wire active projects and vetted
+  memories into the target harness.
+- **`skills/migrating-ai-platforms/migrate.py`** — unpacks Claude multi-zip
+  exports (`conversations`, `projects`, `memories`, `claude_code_cloud`) and
+  ChatGPT `conversations.json` archives, separates throwaway noise into an
+  auditable `dropped.md`, merges duplicate projects into `projects/<slug>/AGENTS.md`
+  starters, and emits secret-screened `memories.jsonl`. Like `detect.py`, it is
+  a self-contained [PEP 723](https://peps.python.org/pep-0723/) script importing
+  only the Python 3.11+ standard library: `python3 skills/migrating-ai-platforms/migrate.py --help`
+  works out of the box, while `./skills/migrating-ai-platforms/migrate.py --help`
+  requires [`uv`](https://docs.astral.sh/uv/) on `PATH` (and fails with
+  `env: uv: No such file or directory` without it). Re-runs are byte-for-byte
+  idempotent and preserve `curation.json`.
+
 ## Installing
 
 Clone the repo, then from its root:
