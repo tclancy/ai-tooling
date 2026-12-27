@@ -8,6 +8,7 @@
 skills	-	~/.agents/skills
 skills	~/.claude	~/.claude/skills
 skills	~/.gemini/config	~/.gemini/config/skills
+agents	-	~/.agents/agents
 agents	~/.claude	~/.claude/agents
 commands	~/.codex	~/.codex/prompts
 bin	-	~/.local/bin
